@@ -130,7 +130,7 @@ impl HighscoreObserver {
     }
 
     fn today() -> String {
-        jiff::Zoned::now().date().to_string()
+        jiff::ZonedDateTime::now().date().to_string()
     }
 
     fn save(&self) -> std::io::Result<()> {
