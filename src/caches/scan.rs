@@ -1,7 +1,7 @@
 //! Filesystem walk: enumerate seeds → ranked `Cache` entries.
 
 use crate::caches::model::{Cache, TopFile};
-use jwalk::WalkDir;
+use dua_core::{Options, Order};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,25 +30,25 @@ pub fn stat_dir_with_progress(root: &Path, on_dir: &mut dyn FnMut()) -> Cache {
     // dotfiles (`.lock`, `.tmp`, `.index`); excluding them would shift
     // newest_mtime onto the OLDER visible files and make active caches
     // look dormant.
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .skip_hidden(false)
-        .into_iter()
-        .flatten()
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    for entry in dua_core::walk(root, threads, Order::Completion, Options::default(), |_| {
+        true
+    })
+    .flatten()
     {
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => {
+        let meta = match entry.metadata {
+            Some(Ok(m)) => m,
+            _ => {
                 unreadable += 1;
                 continue;
             }
         };
-        if meta.is_dir() {
+        if entry.file_type.is_dir() {
             dir_count += 1;
             on_dir();
             continue;
         }
-        if !meta.is_file() {
+        if !entry.file_type.is_file() {
             continue;
         }
         file_count += 1;
@@ -57,7 +57,7 @@ pub fn stat_dir_with_progress(root: &Path, on_dir: &mut dyn FnMut()) -> Cache {
         if let Some(m) = file_mtime {
             newest = Some(newest.map_or(m, |prev| prev.max(m)));
         }
-        let name = entry.file_name().to_string_lossy().to_string();
+        let name = entry.file_name.to_string_lossy().to_string();
         heap.push(Reverse((meta.len(), name, file_mtime)));
         if heap.len() > TOP_K {
             heap.pop();

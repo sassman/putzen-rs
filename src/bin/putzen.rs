@@ -1,17 +1,18 @@
-use std::convert::TryFrom;
 use std::ffi::OsStr;
 use std::io::Result;
 use std::path::PathBuf;
 
 use argh::FromArgs;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use jwalk::Parallelism;
+
+mod walk;
+
+use walk::FolderWalk;
 
 use putzen_cli::caches;
 use putzen_cli::{
-    DecisionContext, DoCleanUp, DryRunCleaner, FileToFolderMatch, Folder, FolderProcessed,
-    HumanReadable, IsFolderToRemove, NiceInteractiveDecider, NoOpObserver, ProperCleaner,
-    RunObserver,
+    DecisionContext, DoCleanUp, DryRunCleaner, FileToFolderMatch, FolderProcessed, HumanReadable,
+    NiceInteractiveDecider, NoOpObserver, ProperCleaner, RunObserver,
 };
 
 #[cfg(feature = "highscore-board")]
@@ -261,63 +262,13 @@ fn visit_path(args: &PutzenCliArgs) -> Result<()> {
     let hidden_policy = HiddenPolicy::from_args(args)
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
 
-    // When --no-hidden is set, let jwalk drop hidden entries natively;
-    // otherwise we keep them all and let `hidden_policy` decide in the closure.
-    let jwalk_skip_hidden = args.no_hidden;
-
     ctx.println(format!("Start cleaning at {}", folder.display()));
-    for folder in jwalk::WalkDirGeneric::<((), Option<Folder>)>::new(folder)
-        .skip_hidden(jwalk_skip_hidden)
-        .follow_links(args.follow)
-        .parallelism(Parallelism::RayonNewPool(8))
-        .process_read_dir(move |depth, _, _, children| {
-            // 1. drop hidden children disallowed by the policy.
-            // depth=None is the virtual root call (parent of the starting dir);
-            // we must NOT filter those children or we'd block the starting dir itself.
-            // When `--no-hidden` is in effect, jwalk's own `skip_hidden(true)`
-            // has already dropped them, so we can skip this pass entirely.
-            if depth.is_some() && !hidden_policy.no_hidden {
-                children.retain(|dir_entry_result| {
-                    let Ok(dir) = dir_entry_result else {
-                        return true;
-                    };
-                    let name = dir.file_name();
-                    // byte-level check: works for non-UTF-8 names too, and `.` is always ASCII
-                    let is_hidden = name.as_encoded_bytes().first() == Some(&b'.');
-                    if !is_hidden {
-                        return true;
-                    }
-                    hidden_policy.allows_hidden(name)
-                });
-            }
-
-            // 2. keep only directories
-            children.retain(|dir_entry_result| {
-                dir_entry_result
-                    .as_ref()
-                    .map(|dir| dir.path().is_dir())
-                    .unwrap_or(false)
-            });
-
-            // 3. existing build-artefact marking
-            children.iter_mut().for_each(|child| {
-                if let Ok(child) = child {
-                    if let Ok(folder) = Folder::try_from(child.path()) {
-                        for rule in to_clean {
-                            if rule.is_folder_to_remove(&folder) {
-                                child.client_state = Some(folder);
-                                child.read_children_path = None;
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        })
-        .into_iter()
-        .filter_map(|f| f.ok())
-        .filter_map(|f| f.client_state)
-    {
+    for folder in FolderWalk::new(
+        &folder,
+        args.follow,
+        move |name| hidden_policy.allows_hidden(name),
+        to_clean,
+    ) {
         'rules: for rule in to_clean {
             let result = folder.accept(&ctx, rule, &*cleaner, &mut decider, &mut *observer);
             match result {
@@ -349,6 +300,47 @@ fn visit_path(args: &PutzenCliArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_walk_follows_symlinked_dirs_only_when_asked() {
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::File::create(outside.path().join("Cargo.toml")).unwrap();
+        std::fs::create_dir(outside.path().join("target")).unwrap();
+
+        let root = tempfile::TempDir::new().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root_path.join("link")).unwrap();
+        // a link back to the root must not loop forever
+        std::os::unix::fs::symlink(&root_path, outside.path().join("back")).unwrap();
+
+        let count = |follow| {
+            let policy = HiddenPolicy::new(false, &[]).unwrap();
+            FolderWalk::new(
+                &root_path,
+                follow,
+                move |name| policy.allows_hidden(name),
+                &FOLDER_TO_CLEANUP,
+            )
+            .count()
+        };
+        assert_eq!(count(false), 0);
+        assert_eq!(count(true), 1);
+    }
+
+    #[test]
+    fn folder_walk_matches_the_starting_directory_itself() {
+        let project = tempfile::TempDir::new().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        std::fs::File::create(project_path.join("Cargo.toml")).unwrap();
+        let target = project_path.join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        let found: Vec<_> =
+            FolderWalk::new(&target, false, |_| false, &FOLDER_TO_CLEANUP).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].as_ref(), target.as_path());
+    }
 
     #[test]
     fn test_e2e_scenario() {
