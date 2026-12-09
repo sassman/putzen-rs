@@ -1,19 +1,19 @@
-use std::collections::HashSet;
-use std::convert::TryFrom;
 use std::ffi::OsStr;
 use std::io::Result;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use argh::FromArgs;
-use dua_core::{Entry, Options, Order, Walk};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+
+#[path = "putzen/walk.rs"]
+mod walk;
+
+use walk::FolderWalk;
 
 use putzen_cli::caches;
 use putzen_cli::{
-    DecisionContext, DoCleanUp, DryRunCleaner, FileToFolderMatch, Folder, FolderProcessed,
-    HumanReadable, IsFolderToRemove, NiceInteractiveDecider, NoOpObserver, ProperCleaner,
-    RunObserver,
+    DecisionContext, DoCleanUp, DryRunCleaner, FileToFolderMatch, FolderProcessed, HumanReadable,
+    NiceInteractiveDecider, NoOpObserver, ProperCleaner, RunObserver,
 };
 
 #[cfg(feature = "highscore-board")]
@@ -227,117 +227,6 @@ fn main() -> Result<()> {
     visit_path(&args)
 }
 
-enum Visit {
-    Skip,
-    Descend,
-    Match(Folder),
-}
-
-/// Single decision point shared by the pruning predicate (worker threads) and
-/// the consumer, so a directory is never pruned and reported inconsistently.
-fn classify(entry: &Entry, policy: &HiddenPolicy, rules: &[FileToFolderMatch]) -> Visit {
-    if entry.depth == 0 {
-        return Visit::Descend;
-    }
-    // byte-level check: works for non-UTF-8 names too, and `.` is always ASCII
-    let is_hidden = entry.file_name.as_encoded_bytes().first() == Some(&b'.');
-    if is_hidden && !policy.allows_hidden(&entry.file_name) {
-        return Visit::Skip;
-    }
-    // A symlink to a directory counts as a directory regardless of `--follow`
-    // (jwalk's `path().is_dir()` did too), so a symlink named `target` still
-    // matches a rule. `--follow` only decides in `FolderWalk::next` whether the
-    // link is also walked into; this function never reads it.
-    let path = entry.path();
-    if !(entry.file_type.is_dir() || entry.file_type.is_symlink() && path.is_dir()) {
-        return Visit::Skip;
-    }
-    match Folder::try_from(path) {
-        Ok(folder) if rules.iter().any(|r| r.is_folder_to_remove(&folder)) => Visit::Match(folder),
-        _ => Visit::Descend,
-    }
-}
-
-/// Yields every folder matching a cleanup rule, without descending into it.
-///
-/// dua-core never follows symlinks, so `--follow` is emulated: each symlinked
-/// directory becomes an additional walk root, deduplicated by canonical path
-/// to survive link cycles.
-struct FolderWalk {
-    follow: bool,
-    policy: Arc<HiddenPolicy>,
-    rules: &'static [FileToFolderMatch],
-    roots: Vec<PathBuf>,
-    visited_roots: HashSet<PathBuf>,
-    yielded: HashSet<PathBuf>,
-    walk: Option<Walk>,
-}
-
-impl FolderWalk {
-    fn new(
-        root: &std::path::Path,
-        follow: bool,
-        policy: HiddenPolicy,
-        rules: &'static [FileToFolderMatch],
-    ) -> Self {
-        Self {
-            follow,
-            policy: Arc::new(policy),
-            rules,
-            roots: vec![root.to_path_buf()],
-            visited_roots: HashSet::from([root.to_path_buf()]),
-            yielded: HashSet::new(),
-            walk: None,
-        }
-    }
-
-    fn start(&self, root: &std::path::Path) -> Walk {
-        let policy = Arc::clone(&self.policy);
-        let rules = self.rules;
-        dua_core::walk(
-            root,
-            8,
-            Order::ParentFirst,
-            Options::default().skip_metadata(),
-            move |entry| matches!(classify(entry, &policy, rules), Visit::Descend),
-        )
-    }
-}
-
-impl Iterator for FolderWalk {
-    type Item = Folder;
-
-    fn next(&mut self) -> Option<Folder> {
-        loop {
-            let Some(walk) = self.walk.as_mut() else {
-                let root = self.roots.pop()?;
-                self.walk = Some(self.start(&root));
-                continue;
-            };
-            let Some(entry) = walk.next() else {
-                self.walk = None;
-                continue;
-            };
-            let Ok(entry) = entry else { continue };
-            match classify(&entry, &self.policy, self.rules) {
-                Visit::Match(folder) => {
-                    if self.yielded.insert(folder.as_ref().to_path_buf()) {
-                        return Some(folder);
-                    }
-                }
-                Visit::Descend if self.follow && entry.file_type.is_symlink() => {
-                    if let Ok(target) = entry.path().canonicalize() {
-                        if self.visited_roots.insert(target.clone()) {
-                            self.roots.push(target);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 fn visit_path(args: &PutzenCliArgs) -> Result<()> {
     let to_clean = &FOLDER_TO_CLEANUP;
     let mut decider = NiceInteractiveDecider::default();
@@ -375,7 +264,12 @@ fn visit_path(args: &PutzenCliArgs) -> Result<()> {
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
 
     ctx.println(format!("Start cleaning at {}", folder.display()));
-    for folder in FolderWalk::new(&folder, args.follow, hidden_policy, to_clean) {
+    for folder in FolderWalk::new(
+        &folder,
+        args.follow,
+        move |name| hidden_policy.allows_hidden(name),
+        to_clean,
+    ) {
         'rules: for rule in to_clean {
             let result = folder.accept(&ctx, rule, &*cleaner, &mut decider, &mut *observer);
             match result {
@@ -423,7 +317,13 @@ mod tests {
 
         let count = |follow| {
             let policy = HiddenPolicy::new(false, &[]).unwrap();
-            FolderWalk::new(&root_path, follow, policy, &FOLDER_TO_CLEANUP).count()
+            FolderWalk::new(
+                &root_path,
+                follow,
+                move |name| policy.allows_hidden(name),
+                &FOLDER_TO_CLEANUP,
+            )
+            .count()
         };
         assert_eq!(count(false), 0);
         assert_eq!(count(true), 1);
