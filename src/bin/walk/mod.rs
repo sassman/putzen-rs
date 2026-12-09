@@ -41,16 +41,20 @@ fn classify(entry: &Entry, allows_hidden: &HiddenFilter, rules: &[FileToFolderMa
 /// Yields every folder matching a cleanup rule, without descending into it.
 ///
 /// dua-core never follows symlinks, so `--follow` is emulated: each symlinked
-/// directory becomes an additional walk root. Directories already reached by
-/// a walk are never started again, which also breaks link cycles.
+/// directory becomes an additional walk root. A root is skipped when an
+/// earlier walk already reached it, which also breaks link cycles.
 pub struct FolderWalk {
     follow: bool,
     allows_hidden: Arc<HiddenFilter>,
     rules: &'static [FileToFolderMatch],
     roots: Vec<PathBuf>,
+    /// Directories reached by a walk; only tracked with `follow`.
     covered: HashSet<PathBuf>,
+    queued: HashSet<PathBuf>,
     yielded: HashSet<PathBuf>,
     walk: Option<Walk>,
+    #[cfg(test)]
+    walks_started: usize,
 }
 
 impl FolderWalk {
@@ -65,9 +69,12 @@ impl FolderWalk {
             allows_hidden: Arc::new(allows_hidden),
             rules,
             roots: vec![root.to_path_buf()],
-            covered: HashSet::from([root.to_path_buf()]),
+            covered: HashSet::new(),
+            queued: HashSet::new(),
             yielded: HashSet::new(),
             walk: None,
+            #[cfg(test)]
+            walks_started: 0,
         }
     }
 
@@ -91,6 +98,13 @@ impl Iterator for FolderWalk {
         loop {
             let Some(walk) = self.walk.as_mut() else {
                 let root = self.roots.pop()?;
+                if self.covered.contains(&root) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.walks_started += 1;
+                }
                 self.walk = Some(self.start(&root));
                 continue;
             };
@@ -105,14 +119,12 @@ impl Iterator for FolderWalk {
                         return Some(folder);
                     }
                 }
-                Visit::Descend if entry.file_type.is_dir() => {
-                    // parent-first order: marked before its children are read, so
-                    // a link back into this subtree is recognised as covered
+                Visit::Descend if self.follow && entry.file_type.is_dir() => {
                     self.covered.insert(entry.path());
                 }
                 Visit::Descend if self.follow && entry.file_type.is_symlink() => {
                     if let Ok(target) = entry.path().canonicalize() {
-                        if self.covered.insert(target.clone()) {
+                        if !self.covered.contains(&target) && self.queued.insert(target.clone()) {
                             self.roots.push(target);
                         }
                     }
@@ -120,5 +132,55 @@ impl Iterator for FolderWalk {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static NO_RULES: [FileToFolderMatch; 0] = [];
+
+    fn walks_started(root: &Path) -> usize {
+        let mut walk = FolderWalk::new(root, true, |_| false, &NO_RULES);
+        while walk.next().is_some() {}
+        walk.walks_started
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_self_links_start_a_single_walk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut dir = root.clone();
+        for i in 0..20 {
+            std::os::unix::fs::symlink(&dir, dir.join("self")).unwrap();
+            dir = dir.join(format!("d{i}"));
+            std::fs::create_dir(&dir).unwrap();
+        }
+        assert_eq!(walks_started(&root), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_into_the_walked_tree_is_not_walked_again() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/deep")).unwrap();
+        // sibling order is unspecified, so the link may be seen before its target
+        std::os::unix::fs::symlink(root.join("a/deep"), root.join("0-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/deep"), root.join("z-link")).unwrap();
+        assert_eq!(walks_started(&root), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_to_an_unseen_directory_is_walked_once() {
+        let outside = tempfile::TempDir::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("a")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("b")).unwrap();
+        assert_eq!(walks_started(&root), 2);
     }
 }
