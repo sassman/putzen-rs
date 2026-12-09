@@ -21,7 +21,7 @@ pub fn tildify(path: &Path, home: Option<&Path>) -> String {
 /// Format a `SystemTime` as an absolute `YYYY-MM-DD` date in the system local zone.
 pub fn human_date(t: SystemTime) -> String {
     let ts: jiff::Timestamp = t.try_into().unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    let zoned = ts.to_zoned(jiff::tz::TimeZone::system());
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
     zoned.strftime("%Y-%m-%d").to_string()
 }
 
