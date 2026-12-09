@@ -157,6 +157,15 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
 
+    fn set_mtime(path: &Path, t: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
     #[test]
     fn stat_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -199,14 +208,11 @@ mod tests {
         let new = tmp.path().join("new");
         File::create(&new).unwrap().write_all(&[0u8; 10]).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        filetime::set_file_mtime(
+        set_mtime(
             &old,
-            filetime::FileTime::from_system_time(
-                std::time::SystemTime::now() - std::time::Duration::from_secs(86_400),
-            ),
-        )
-        .ok();
-        filetime::set_file_mtime(&new, filetime::FileTime::from_system_time(later)).ok();
+            std::time::SystemTime::now() - std::time::Duration::from_secs(86_400),
+        );
+        set_mtime(&new, later);
 
         let c = stat_dir(tmp.path());
         // The youngest file's mtime wins.
@@ -223,18 +229,15 @@ mod tests {
         // file's recent mtime wins.
         let old = tmp.path().join("old");
         File::create(&old).unwrap().write_all(&[0u8; 1]).unwrap();
-        filetime::set_file_mtime(
+        set_mtime(
             &old,
-            filetime::FileTime::from_system_time(
-                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60),
-            ),
-        )
-        .ok();
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60),
+        );
 
         let hidden = tmp.path().join(".lock");
         File::create(&hidden).unwrap().write_all(&[0u8; 1]).unwrap();
         let later = std::time::SystemTime::now();
-        filetime::set_file_mtime(&hidden, filetime::FileTime::from_system_time(later)).ok();
+        set_mtime(&hidden, later);
 
         let c = stat_dir(tmp.path());
         let nm = c.newest_mtime.expect("expected a newest_mtime");
