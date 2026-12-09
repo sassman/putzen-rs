@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use argh::FromArgs;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-#[path = "putzen/walk.rs"]
 mod walk;
 
 use walk::FolderWalk;
