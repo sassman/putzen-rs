@@ -244,8 +244,10 @@ fn classify(entry: &Entry, policy: &HiddenPolicy, rules: &[FileToFolderMatch]) -
     if is_hidden && !policy.allows_hidden(&entry.file_name) {
         return Visit::Skip;
     }
-    // A symlink to a directory counts as a directory: it can match a rule,
-    // and `--follow` needs to see it.
+    // A symlink to a directory counts as a directory regardless of `--follow`
+    // (jwalk's `path().is_dir()` did too), so a symlink named `target` still
+    // matches a rule. `--follow` only decides in `FolderWalk::next` whether the
+    // link is also walked into; this function never reads it.
     let path = entry.path();
     if !(entry.file_type.is_dir() || entry.file_type.is_symlink() && path.is_dir()) {
         return Visit::Skip;
