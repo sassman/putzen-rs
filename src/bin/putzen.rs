@@ -306,7 +306,7 @@ fn visit_path(args: &PutzenCliArgs) -> Result<()> {
                         for rule in to_clean {
                             if rule.is_folder_to_remove(&folder) {
                                 child.client_state = Some(folder);
-                                child.read_children_path = None;
+                                child.read_children = None;
                                 return;
                             }
                         }
