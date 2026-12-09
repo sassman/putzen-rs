@@ -329,6 +329,20 @@ mod tests {
     }
 
     #[test]
+    fn folder_walk_matches_the_starting_directory_itself() {
+        let project = tempfile::TempDir::new().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        std::fs::File::create(project_path.join("Cargo.toml")).unwrap();
+        let target = project_path.join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        let found: Vec<_> =
+            FolderWalk::new(&target, false, |_| false, &FOLDER_TO_CLEANUP).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].as_ref(), target.as_path());
+    }
+
+    #[test]
     fn test_e2e_scenario() {
         let root_folder = tempfile::TempDir::new().unwrap();
         let target_folder = root_folder.path().join("target");

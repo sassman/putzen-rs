@@ -17,18 +17,17 @@ enum Visit {
 /// Single decision point shared by the pruning predicate (worker threads) and
 /// the consumer, so a directory is never pruned and reported inconsistently.
 fn classify(entry: &Entry, allows_hidden: &HiddenFilter, rules: &[FileToFolderMatch]) -> Visit {
-    if entry.depth == 0 {
-        return Visit::Descend;
-    }
+    // The starting directory is exempt from the hidden filter, but not from
+    // the rules: `putzen <project>/target` must clean `target`.
     // byte-level check: works for non-UTF-8 names too, and `.` is always ASCII
     let is_hidden = entry.file_name.as_encoded_bytes().first() == Some(&b'.');
-    if is_hidden && !allows_hidden(&entry.file_name) {
+    if entry.depth > 0 && is_hidden && !allows_hidden(&entry.file_name) {
         return Visit::Skip;
     }
     // A symlink to a directory counts as a directory regardless of `--follow`
-    // (jwalk's `path().is_dir()` did too), so a symlink named `target` still
-    // matches a rule. `--follow` only decides in `FolderWalk::next` whether the
-    // link is also walked into; this function never reads it.
+    // (jwalk's `path().is_dir()` did too), so a link to a directory that
+    // matches a rule is reported. `--follow` only decides in `FolderWalk::next`
+    // whether the link is also walked into; this function never reads it.
     let path = entry.path();
     if !(entry.file_type.is_dir() || entry.file_type.is_symlink() && path.is_dir()) {
         return Visit::Skip;
@@ -42,14 +41,14 @@ fn classify(entry: &Entry, allows_hidden: &HiddenFilter, rules: &[FileToFolderMa
 /// Yields every folder matching a cleanup rule, without descending into it.
 ///
 /// dua-core never follows symlinks, so `--follow` is emulated: each symlinked
-/// directory becomes an additional walk root, deduplicated by canonical path
-/// to survive link cycles.
+/// directory becomes an additional walk root. Directories already reached by
+/// a walk are never started again, which also breaks link cycles.
 pub struct FolderWalk {
     follow: bool,
     allows_hidden: Arc<HiddenFilter>,
     rules: &'static [FileToFolderMatch],
     roots: Vec<PathBuf>,
-    visited_roots: HashSet<PathBuf>,
+    covered: HashSet<PathBuf>,
     yielded: HashSet<PathBuf>,
     walk: Option<Walk>,
 }
@@ -66,7 +65,7 @@ impl FolderWalk {
             allows_hidden: Arc::new(allows_hidden),
             rules,
             roots: vec![root.to_path_buf()],
-            visited_roots: HashSet::from([root.to_path_buf()]),
+            covered: HashSet::from([root.to_path_buf()]),
             yielded: HashSet::new(),
             walk: None,
         }
@@ -106,9 +105,14 @@ impl Iterator for FolderWalk {
                         return Some(folder);
                     }
                 }
+                Visit::Descend if entry.file_type.is_dir() => {
+                    // parent-first order: marked before its children are read, so
+                    // a link back into this subtree is recognised as covered
+                    self.covered.insert(entry.path());
+                }
                 Visit::Descend if self.follow && entry.file_type.is_symlink() => {
                     if let Ok(target) = entry.path().canonicalize() {
-                        if self.visited_roots.insert(target.clone()) {
+                        if self.covered.insert(target.clone()) {
                             self.roots.push(target);
                         }
                     }
