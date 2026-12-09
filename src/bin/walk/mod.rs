@@ -53,7 +53,7 @@ pub struct FolderWalk {
     queued: HashSet<PathBuf>,
     yielded: HashSet<PathBuf>,
     walk: Option<Walk>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     walks_started: usize,
 }
 
@@ -73,7 +73,7 @@ impl FolderWalk {
             queued: HashSet::new(),
             yielded: HashSet::new(),
             walk: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             walks_started: 0,
         }
     }
@@ -101,7 +101,7 @@ impl Iterator for FolderWalk {
                 if self.covered.contains(&root) {
                     continue;
                 }
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 {
                     self.walks_started += 1;
                 }
@@ -135,7 +135,7 @@ impl Iterator for FolderWalk {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -147,7 +147,6 @@ mod tests {
         walk.walks_started
     }
 
-    #[cfg(unix)]
     #[test]
     fn nested_self_links_start_a_single_walk() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -161,7 +160,6 @@ mod tests {
         assert_eq!(walks_started(&root), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn link_into_the_walked_tree_is_not_walked_again() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -173,7 +171,6 @@ mod tests {
         assert_eq!(walks_started(&root), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn link_to_an_unseen_directory_is_walked_once() {
         let outside = tempfile::TempDir::new().unwrap();
