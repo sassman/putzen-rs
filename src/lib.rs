@@ -12,12 +12,11 @@ pub use crate::cleaner::*;
 pub use crate::decider::*;
 pub use crate::observer::*;
 
-use jwalk::{ClientState, DirEntry, Parallelism};
+use dua_core::{Options, Order};
 use std::convert::{TryFrom, TryInto};
 use std::fmt::{Display, Formatter};
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub struct FileToFolderMatch {
     file_to_check: &'static str,
@@ -123,45 +122,25 @@ impl Folder {
     }
 
     fn calculate_size(&self) -> usize {
-        jwalk::WalkDirGeneric::<((), Option<usize>)>::new(self.as_ref())
-            .skip_hidden(false)
-            .follow_links(false)
-            .parallelism(Parallelism::RayonDefaultPool {
-                busy_timeout: Duration::from_secs(60),
-            })
-            .process_read_dir(|_, _, _, dir_entry_results| {
-                dir_entry_results.iter_mut().for_each(|dir_entry_result| {
-                    if let Ok(dir_entry) = dir_entry_result {
-                        if !dir_entry.file_type.is_dir() {
-                            dir_entry.client_state = Some(
-                                dir_entry
-                                    .metadata()
-                                    .map(|m| m.len() as usize)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                })
-            })
-            .into_iter()
-            .filter_map(|f| f.ok())
-            .filter_map(|e| e.client_state)
-            .sum()
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        dua_core::walk(
+            self.as_ref(),
+            threads,
+            Order::Completion,
+            Options::default(),
+            |_| true,
+        )
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| !entry.file_type.is_dir())
+        .filter_map(|entry| entry.metadata?.ok())
+        .map(|metadata| metadata.len() as usize)
+        .sum()
     }
 }
 
 impl Display for Folder {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.display())
-    }
-}
-
-impl<A: ClientState> TryFrom<DirEntry<A>> for Folder {
-    type Error = std::io::Error;
-
-    fn try_from(value: DirEntry<A>) -> std::result::Result<Self, Self::Error> {
-        let path = value.path();
-        path.try_into() // see below..
     }
 }
 
