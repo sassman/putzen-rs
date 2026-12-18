@@ -342,9 +342,9 @@ dependencies = [
 
 [[package]]
 name = "dua-core"
-version = "7.0.0"
+version = "7.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20251112afc739de1cbf4e7aeb406b5a4b95d243cd0b0a15ea7a68f0f6c515fe"
+checksum = "1227a310f81624718853bf280d8ae8971bf0907e1114da61a6981914e07aba32"
 dependencies = [
  "crossbeam",
  "libc",
